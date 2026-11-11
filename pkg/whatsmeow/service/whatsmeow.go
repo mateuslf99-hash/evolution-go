@@ -301,12 +301,39 @@ func (w whatsmeowService) ForceUpdateJid(instanceId string, number string) error
 	return nil
 }
 
+// O sqlstore.Container abre o próprio pool database/sql e roda a checagem de
+// migração do schema na criação. Criar um por chamada de StartClient vazava um
+// pool a cada reinício de cliente (bug conhecido da 0.7.2: "pq: sorry, too many
+// clients already" depois de ~100 reinícios → instância "conectada" e surda).
+// Portado de evolution-foundation/evolution-go PR #199: um único container por
+// processo; ele é seguro para uso concorrente.
+var (
+	sharedStoreContainer     *sqlstore.Container
+	sharedStoreContainerErr  error
+	sharedStoreContainerOnce sync.Once
+)
+
+func (w whatsmeowService) storeContainer() (*sqlstore.Container, error) {
+	sharedStoreContainerOnce.Do(func() {
+		var dbLog waLog.Logger
+		if w.config.WaDebug != "" {
+			dbLog = waLog.Stdout("Database", w.config.WaDebug, true)
+		}
+		if w.config.PostgresAuthDB != "" {
+			sharedStoreContainer, sharedStoreContainerErr = sqlstore.New(context.Background(), "postgres", w.config.PostgresAuthDB, dbLog)
+			return
+		}
+		dsn := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", w.exPath)
+		sharedStoreContainer, sharedStoreContainerErr = sqlstore.New(context.Background(), "sqlite", dsn, dbLog)
+	})
+	return sharedStoreContainer, sharedStoreContainerErr
+}
+
 func (w whatsmeowService) StartClient(cd *ClientData) {
 
 	w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("Starting websocket connection to Whatsapp for user '%s'", cd.Instance.Id)
 
 	var deviceStore *store.Device
-	var err error
 
 	if w.clientPointer[cd.Instance.Id] != nil {
 		if w.clientPointer[cd.Instance.Id].IsConnected() {
@@ -314,24 +341,7 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 		}
 	}
 
-	var container *sqlstore.Container
-
-	if w.config.WaDebug != "" {
-		dbLog := waLog.Stdout("Database", w.config.WaDebug, true)
-		if w.config.PostgresAuthDB != "" {
-			container, err = sqlstore.New(context.Background(), "postgres", w.config.PostgresAuthDB, dbLog)
-		} else {
-			dsn := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", w.exPath)
-			container, err = sqlstore.New(context.Background(), "sqlite", dsn, dbLog)
-		}
-	} else {
-		if w.config.PostgresAuthDB != "" {
-			container, err = sqlstore.New(context.Background(), "postgres", w.config.PostgresAuthDB, nil)
-		} else {
-			dsn := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", w.exPath)
-			container, err = sqlstore.New(context.Background(), "sqlite", dsn, nil)
-		}
-	}
+	container, err := w.storeContainer()
 
 	if err != nil {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to create container: %v", cd.Instance.Id, err)
@@ -856,6 +866,19 @@ func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	if killChan, exists := mycli.killChannel[instanceID]; exists {
 		killChan <- true
 	}
+}
+
+// Evita reiniciar a mesma instância várias vezes enquanto o KeepAliveTimeout
+// continua chegando (a cada ~20s) antes do restart completar.
+var keepAliveRestartEm sync.Map // instanceID -> time.Time
+
+func keepAliveRestartPermitido(instanceID string) bool {
+	agora := time.Now()
+	if v, ok := keepAliveRestartEm.Load(instanceID); ok && agora.Sub(v.(time.Time)) < 2*time.Minute {
+		return false
+	}
+	keepAliveRestartEm.Store(instanceID, agora)
+	return true
 }
 
 func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
@@ -1971,6 +1994,25 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}
+	case *events.KeepAliveTimeout:
+		// Conexão zumbi (brunonakai/evolution-go PR #10, adaptado): com
+		// EnableAutoReconnect desligado o whatsmeow só emite KeepAliveTimeout e
+		// nunca Disconnected; o socket morto fica "conectado" e surdo. Passado
+		// KeepAliveMaxFailTime, reinicia a instância pelo mesmo caminho do
+		// Disconnected (com o store compartilhado isso não vaza pool).
+		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Keepalive timed out (%d consecutive, last success %s)", mycli.userID, evt.ErrorCount, evt.LastSuccess.Format(time.RFC3339))
+		if time.Since(evt.LastSuccess) > whatsmeow.KeepAliveMaxFailTime && keepAliveRestartPermitido(mycli.userID) {
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Keepalive failing for over %s; restarting instance", mycli.userID, whatsmeow.KeepAliveMaxFailTime)
+			go func(instanceID string) {
+				if err := mycli.service.ReconnectClient(instanceID); err != nil {
+					mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Failed to restart instance after keepalive timeout: %v", instanceID, err)
+				}
+			}(mycli.userID)
+		}
+		return
+	case *events.KeepAliveRestored:
+		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Keepalive restored", mycli.userID)
+		return
 	case *events.Disconnected:
 		doWebhook = true
 		postMap["event"] = "Disconnected"

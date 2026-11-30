@@ -15,6 +15,7 @@ type LabelHandler interface {
 	ChatUnlabel(ctx *gin.Context)
 	MessageUnlabel(ctx *gin.Context)
 	GetLabels(ctx *gin.Context)
+	ResyncAppState(ctx *gin.Context)
 }
 
 type labelHandler struct {
@@ -286,6 +287,30 @@ func (l *labelHandler) GetLabels(ctx *gin.Context) {
 	}
 
 	ctx.JSON(http.StatusOK, labels)
+}
+
+// Full resync of an app state collection (fixes "mismatching LTHash" / 409 conflict on labels)
+// @Summary Resync app state
+// @Tags Label
+// @Accept json
+// @Produce json
+// @Success 200 {object} gin.H "success"
+// @Router /label/resync [post]
+func (l *labelHandler) ResyncAppState(ctx *gin.Context) {
+	instance, ok := ctx.MustGet("instance").(*instance_model.Instance)
+	if !ok {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": "instance not found"})
+		return
+	}
+	var data struct {
+		Name string `json:"name"`
+	}
+	_ = ctx.ShouldBindBodyWithJSON(&data)
+	if err := l.labelService.ResyncAppState(data.Name, instance); err != nil {
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	ctx.JSON(http.StatusOK, gin.H{"message": "success"})
 }
 
 func NewLabelHandler(

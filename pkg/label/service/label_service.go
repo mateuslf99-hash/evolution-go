@@ -3,6 +3,8 @@ package label_service
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -22,6 +24,7 @@ type LabelService interface {
 	ChatUnlabel(data *ChatLabelStruct, instance *instance_model.Instance) error
 	MessageUnlabel(data *MessageLabelStruct, instance *instance_model.Instance) error
 	GetLabels(instance *instance_model.Instance) ([]label_model.Label, error)
+	ResyncAppState(name string, instance *instance_model.Instance) error
 }
 
 type labelService struct {
@@ -100,7 +103,7 @@ func (l *labelService) ChatLabel(data *ChatLabelStruct, instance *instance_model
 		return errors.New("error parse community jid")
 	}
 
-	err = client.SendAppState(context.Background(), appstate.BuildLabelChat(
+	err = l.sendAppStateCurando(client, instance.Id, appstate.BuildLabelChat(
 		jid,
 		data.LabelID,
 		true,
@@ -125,7 +128,7 @@ func (l *labelService) MessageLabel(data *MessageLabelStruct, instance *instance
 		return errors.New("error parse community jid")
 	}
 
-	err = client.SendAppState(context.Background(), appstate.BuildLabelMessage(
+	err = l.sendAppStateCurando(client, instance.Id, appstate.BuildLabelMessage(
 		jid,
 		data.LabelID,
 		data.MessageID,
@@ -145,7 +148,7 @@ func (l *labelService) EditLabel(data *EditLabelStruct, instance *instance_model
 		return err
 	}
 
-	err = client.SendAppState(context.Background(), appstate.BuildLabelEdit(
+	err = l.sendAppStateCurando(client, instance.Id, appstate.BuildLabelEdit(
 		data.LabelID,
 		data.Name,
 		int32(data.Color),
@@ -171,7 +174,7 @@ func (l *labelService) ChatUnlabel(data *ChatLabelStruct, instance *instance_mod
 		return errors.New("error parse community jid")
 	}
 
-	err = client.SendAppState(context.Background(), appstate.BuildLabelChat(
+	err = l.sendAppStateCurando(client, instance.Id, appstate.BuildLabelChat(
 		jid,
 		data.LabelID,
 		false,
@@ -196,7 +199,7 @@ func (l *labelService) MessageUnlabel(data *MessageLabelStruct, instance *instan
 		return errors.New("error parse community jid")
 	}
 
-	err = client.SendAppState(context.Background(), appstate.BuildLabelMessage(
+	err = l.sendAppStateCurando(client, instance.Id, appstate.BuildLabelMessage(
 		jid,
 		data.LabelID,
 		data.MessageID,
@@ -237,4 +240,46 @@ func NewLabelService(
 		labelRepository:  labelRepository,
 		loggerWrapper:    loggerWrapper,
 	}
+}
+
+// Coleções de app state do WhatsApp (etiquetas, contatos, fixar, arquivar...).
+var appStateNomes = map[string]bool{
+	string(appstate.WAPatchCriticalBlock):      true,
+	string(appstate.WAPatchCriticalUnblockLow): true,
+	string(appstate.WAPatchRegularLow):         true,
+	string(appstate.WAPatchRegularHigh):        true,
+	string(appstate.WAPatchRegular):            true,
+}
+
+// ResyncAppState baixa do zero uma coleção de app state do chip. Conserta a
+// cópia local corrompida ("failed to verify patch vN: mismatching LTHash"),
+// que trava toda criação/aplicação de etiqueta com 409 conflict.
+func (l *labelService) ResyncAppState(name string, instance *instance_model.Instance) error {
+	if name == "" {
+		name = string(appstate.WAPatchRegular)
+	}
+	if !appStateNomes[name] {
+		return fmt.Errorf("invalid app state name: %s", name)
+	}
+	client, err := l.ensureClientConnected(instance.Id)
+	if err != nil {
+		return err
+	}
+	l.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] full resync of app state %s", instance.Id, name)
+	return client.FetchAppState(context.Background(), appstate.WAPatchName(name), true, false)
+}
+
+// sendAppStateCurando envia a mudança; se falhar porque a cópia local da
+// coleção está corrompida (LTHash), ressincroniza a coleção do zero e tenta
+// de novo uma única vez.
+func (l *labelService) sendAppStateCurando(client *whatsmeow.Client, instanceId string, patch appstate.PatchInfo) error {
+	err := client.SendAppState(context.Background(), patch)
+	if err == nil || !strings.Contains(err.Error(), "mismatching LTHash") {
+		return err
+	}
+	l.loggerWrapper.GetLogger(instanceId).LogWarn("[%s] app state %s corrupted, full resync and retry: %v", instanceId, patch.Type, err)
+	if errSync := client.FetchAppState(context.Background(), patch.Type, true, false); errSync != nil {
+		return fmt.Errorf("%w (also, full resync failed: %v)", err, errSync)
+	}
+	return client.SendAppState(context.Background(), patch)
 }

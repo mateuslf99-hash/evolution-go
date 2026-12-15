@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/image/webp"
@@ -130,7 +131,16 @@ type MyClient struct {
 	loggerWrapper      *logger_wrapper.LoggerManager
 	qrcodeCount        int
 	passkeyCeremony    *ceremony.Store
+	// true quando este cliente foi aposentado (QR esgotado, kill ou reconexão):
+	// a rotação de QR dele para e ele não dispara mais teardown.
+	qrEncerrado atomic.Bool
 }
+
+// mapasMu serializa as ESCRITAS nos mapas compartilhados clientPointer /
+// myClientPointer / killChannel. Duas instâncias reiniciando no mesmo instante
+// escreviam neles sem trava → `fatal error: concurrent map writes` derrubava o
+// processo inteiro (queda de 14/12). Nunca segurar a trava durante I/O.
+var mapasMu sync.Mutex
 
 func (mycli *MyClient) persistMessageAsync(message message_model.Message) {
 	if mycli == nil || mycli.messageRepository == nil {
@@ -206,10 +216,15 @@ func (w whatsmeowService) ReconnectClient(instanceId string) error {
 		}
 	}
 
-	// Remover das estruturas
+	// Remover das estruturas (aposenta o cliente antigo: a rotação de QR dele para)
+	mapasMu.Lock()
+	if antigo, ok := w.myClientPointer[instanceId]; ok && antigo != nil {
+		antigo.qrEncerrado.Store(true)
+	}
 	delete(w.clientPointer, instanceId)
 	delete(w.myClientPointer, instanceId)
 	delete(w.killChannel, instanceId)
+	mapasMu.Unlock()
 
 	// Limpar cache de userInfo para esta instância
 	if instance, err := w.instanceRepository.GetInstanceByID(instanceId); err == nil {
@@ -427,7 +442,9 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 	clientLog := waLog.Stdout("Client", minLevel, true)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
 
+	mapasMu.Lock()
 	w.clientPointer[cd.Instance.Id] = client
+	mapasMu.Unlock()
 
 	if cd.IsProxy {
 		var proxyConfig ProxyConfig
@@ -515,7 +532,9 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 	mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
 
 	// Armazena o MyClient no map para permitir atualizações posteriores
+	mapasMu.Lock()
 	w.myClientPointer[cd.Instance.Id] = mycli
+	mapasMu.Unlock()
 
 	if client.Store.ID != nil {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Already logged in with JID: %s", cd.Instance.Id, client.Store.ID.String())
@@ -591,10 +610,19 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 		select {
 		case <-w.killChannel[cd.Instance.Id]:
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("Received kill signal for user '%s'", cd.Instance.Id)
+			mycli.qrEncerrado.Store(true)
 			client.Disconnect()
 
-			delete(w.clientPointer, cd.Instance.Id)
-			delete(w.myClientPointer, cd.Instance.Id)
+			mapasMu.Lock()
+			// Só remove se ainda for ESTE cliente: um ReconnectClient pode já ter
+			// registrado um cliente novo para a mesma instância.
+			if w.clientPointer[cd.Instance.Id] == client {
+				delete(w.clientPointer, cd.Instance.Id)
+			}
+			if w.myClientPointer[cd.Instance.Id] == mycli {
+				delete(w.myClientPointer, cd.Instance.Id)
+			}
+			mapasMu.Unlock()
 
 			// Limpar cache de userInfo para esta instância
 			w.userInfoCache.Delete(cd.Instance.Token)
@@ -637,6 +665,16 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 
 			if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 				go mycli.service.SendToGlobalQueues(postMap["event"].(string), values, mycli.userID)
+			}
+
+			// Chip SEM pareamento (QR esgotado, deslogado ou socket fechado antes
+			// de parear): NÃO reinicia. Reiniciar gerava QR de novo para sempre e,
+			// somado ao ReconnectClient do evento Disconnected, criava 2 clientes a
+			// cada queda (tempestade que derrubou o processo em 14/12). O próximo
+			// /instance/connect ou /instance/qr sobe um cliente novo.
+			if client.Store == nil || client.Store.ID == nil {
+				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Sem pareamento: cliente encerrado, aguardando novo connect (sem laço de QR)", cd.Instance.Id)
+				return
 			}
 
 			// restart client
@@ -725,6 +763,9 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 			// so we must also consult the ceremony store, otherwise a ceremony
 			// that outlasts QR rotation would have its socket/client torn down.
 			if mycli.WAClient == nil || mycli.WAClient.Store.ID != nil {
+				return
+			}
+			if mycli.qrEncerrado.Load() {
 				return
 			}
 			if mycli.passkeyCeremony != nil && mycli.passkeyCeremony.HasActiveByInstance(instanceID) {
@@ -827,6 +868,11 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	instanceID := mycli.userID
 
+	// Uma única vez por cliente; cliente já aposentado não derruba o sucessor.
+	if !mycli.qrEncerrado.CompareAndSwap(false, true) {
+		return
+	}
+
 	if err := mycli.instanceRepository.UpdateQrcode(instanceID, ""); err != nil {
 		mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Error updating instance: %s", instanceID, err)
 	}
@@ -864,7 +910,11 @@ func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	// the original timeout branch so the signal is never dropped.
 	mycli.loggerWrapper.GetLogger(instanceID).LogWarn("[%s] QR timeout — signaling kill channel", instanceID)
 	if killChan, exists := mycli.killChannel[instanceID]; exists {
-		killChan <- true
+		select {
+		case killChan <- true:
+		case <-time.After(30 * time.Second):
+			// laço do StartClient já saiu: não deixa a goroutine presa
+		}
 	}
 }
 
@@ -2028,13 +2078,21 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}
 
-		// Trigger instance restart via websocket-capable service (non-blocking)
-		go func(instanceID string) {
-			mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] Disconnected detected, restarting instance", instanceID)
-			if err := mycli.service.ReconnectClient(instanceID); err != nil {
-				mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Failed to restart instance: %v", instanceID, err)
-			}
-		}(mycli.userID)
+		cerimoniaAtiva := mycli.passkeyCeremony != nil && mycli.passkeyCeremony.HasActiveByInstance(mycli.userID)
+		if !cerimoniaAtiva && mycli.WAClient != nil && mycli.WAClient.Store != nil && mycli.WAClient.Store.ID == nil {
+			// Sem pareamento: reconectar só geraria outro QR (o que já foi entregue
+			// deixou de valer). Encerra limpo e espera um novo connect.
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Disconnected sem pareamento: encerrando sessão de QR, sem reconectar", mycli.userID)
+			go mycli.teardownQR("", false)
+		} else {
+			// Trigger instance restart via websocket-capable service (non-blocking)
+			go func(instanceID string) {
+				mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] Disconnected detected, restarting instance", instanceID)
+				if err := mycli.service.ReconnectClient(instanceID); err != nil {
+					mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Failed to restart instance: %v", instanceID, err)
+				}
+			}(mycli.userID)
+		}
 	case *events.LabelEdit:
 		doWebhook = true
 		postMap["event"] = "LabelEdit"
@@ -2429,7 +2487,9 @@ func (w whatsmeowService) StartInstance(instanceId string) error {
 		}
 	}
 
+	mapasMu.Lock()
 	w.killChannel[instance.Id] = make(chan bool)
+	mapasMu.Unlock()
 
 	clientData := &ClientData{
 		Instance:      instance,
@@ -2810,13 +2870,17 @@ func (w whatsmeowService) ClearInstanceCache(instanceId string, token string) er
 
 	// Limpar myClientPointer se existir
 	if _, exists := w.myClientPointer[instanceId]; exists {
+		mapasMu.Lock()
 		delete(w.myClientPointer, instanceId)
+		mapasMu.Unlock()
 		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] MyClient pointer cleared", instanceId)
 	}
 
 	// Limpar clientPointer se existir
 	if _, exists := w.clientPointer[instanceId]; exists {
+		mapasMu.Lock()
 		delete(w.clientPointer, instanceId)
+		mapasMu.Unlock()
 		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Client pointer cleared", instanceId)
 	}
 
@@ -2829,7 +2893,9 @@ func (w whatsmeowService) ClearInstanceCache(instanceId string, token string) er
 			// Canal pode estar bloqueado, apenas fecha
 		}
 		close(killChan)
+		mapasMu.Lock()
 		delete(w.killChannel, instanceId)
+		mapasMu.Unlock()
 		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Kill channel cleared", instanceId)
 	}
 
